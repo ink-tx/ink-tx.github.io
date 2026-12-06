@@ -4,7 +4,7 @@ date: 2026-12-06 10:00:00 +0800
 course: "信息安全"
 kind: "学习笔记"
 tags: ["Webshell", "一句话木马", "反弹连接", "Meterpreter", "检测与防御"]
-summary: "把「让一台机器听你的话」拆成两条路径：系统层用漏洞投递反向载荷拿会话，Web 层往站点放一行 PHP 开命令通道。本文不执行任何实验，只讲清反向连接为什么能穿透 NAT、一行代码为什么等于一个 shell、两条路径的权限边界，以及检测与防御该看哪些点。"
+summary: "把「让一台机器听你的话」拆成两条路径：系统层用漏洞投递反向载荷拿会话，Web 层往站点放一行 PHP 开命令通道。本文不执行任何实验，只讲清反向连接为什么能穿透 NAT、一行代码为什么等于一个 shell、两条路径的权限边界，以及检测与防御该看哪些点；配 6 张引自两篇公开实验记录的示意图。"
 ---
 
 ## 摘要
@@ -58,6 +58,18 @@ run
 
 `multi/handler` 本身不攻击，它只负责监听；`run` 之后出现的 `Started reverse TCP handler` 表示监听就绪，`Sending stage` 表示目标已连上、正在下发第二阶段，`Meterpreter session 1 opened` 表示会话建立。
 
+<figure>
+  <img src="/assets/images/webshell/fig1-session.png" alt="meterpreter 会话建立后的 sysinfo 与 getuid">
+  <figcaption>图 1　会话建立：<code>sysinfo</code> 显示 Windows 7 SP1，<code>getuid</code> 返回普通用户 <code>shu278</code>，权限尚未提升（图源：shu278 的实验记录）</figcaption>
+</figure>
+
+如果不在实战环境里跑 msf，也可以用一段几十行的脚本复刻同样的过程：主控端监听端口，被控端主动连回来，连上后主控端下发命令、被控端把输出回传。下面的输出与上面的 msf 流程一一对应——先 `Started reverse TCP handler`，再 `Connection received`，最后进入 `session1 >` 交互提示符。
+
+<figure>
+  <img src="/assets/images/webshell/reverse-session.png" alt="Python 复刻的反向会话，命令下发与结果回传">
+  <figcaption>图 2　用 Python handler 复刻的反向会话：beacon 上报主机名与系统版本，之后逐条执行 <code>whoami</code>、<code>hostname</code>（图源：0x1oly404 的实验记录）</figcaption>
+</figure>
+
 ### 2.3 这条链的破绽在哪
 
 从防守视角看，反向连接最显眼的不是「进来了」，而是「**出去了**」：
@@ -86,6 +98,11 @@ run
 
 三件事凑齐，就得到一个「用 HTTP 当管道的命令行」：请求 `shell.php?cmd=whoami`，页面返回当前用户；换成 POST 也能用，因为 `$_REQUEST` 两个来源都收。
 
+<figure>
+  <img src="/assets/images/webshell/shell-source.png" alt="shell.php 的一句话木马源码">
+  <figcaption>图 4　落在 Web 目录里的 <code>shell.php</code>：把函数名放进变量再调用，行为与直接写 <code>system()</code> 完全一致（图源：0x1oly404 的实验记录）</figcaption>
+</figure>
+
 同类的还有 `exec()`、`shell_exec()`、`passthru()`、`popen()`、`proc_open()`；代码执行类则是 `eval()`、`assert()`（7.x 起不再接受字符串动态执行）、`create_function()`（7.2 废弃、8.0 移除）。它们共同的特征是：**参数来自请求，执行结果回到页面**。
 
 ### 3.2 蚁剑这类工具在做什么
@@ -95,6 +112,16 @@ run
 1. POST 到木马地址，body 是「连接密码=一段 PHP 代码」；
 2. 服务端木马执行这段代码（`scandir` 列目录、`file_get_contents` 读文件、`shell_exec` 执行命令）；
 3. 结果统一 `base64_encode` 后回传，避免二进制和中文把响应弄坏。
+
+<figure>
+  <img src="/assets/images/webshell/antsword-traffic.png" alt="复刻蚁剑的 POST 流量：参数名叫 ant，payload 是 PHP 代码，回传 base64">
+  <figcaption>图 5　一次「列目录」请求的完整结构：POST 的 <code>ant</code> 参数是一段 PHP，响应体是 base64，解码后就是目录列表（图源：0x1oly404 的实验记录）</figcaption>
+</figure>
+
+<figure>
+  <img src="/assets/images/webshell/fig5-antsword.png" alt="蚁剑虚拟终端中执行 id、pwd、ls">
+  <figcaption>图 6　蚁剑的「虚拟终端」：<code>id</code> 返回 <code>www-data</code>，<code>pwd</code> 为 <code>/var/www/html</code>，权限止步于 Web 账号（图源：shu278 的实验记录）</figcaption>
+</figure>
 
 所谓「虚拟终端」「文件管理」「数据库管理」，背后都是这同一套机制在不同函数上的组合。它的流量特征因此很像正常业务：一个普通 POST，参数名还能自定义，单看关键字很难拦。
 
@@ -128,6 +155,11 @@ run
 - 载荷里写死的 `LHOST` 是内网地址（如 `192.168.x.x`），公网沙箱根本连不到；
 - 连不上就没有 stage 下发、没有命令执行、没有加密外联，动态行为只剩「尝试连接」；
 - 沙箱只能证明「它想连出去」，不能证明「它连上之后会做什么」。
+
+<figure>
+  <img src="/assets/images/webshell/fig2-sandbox.png" alt="微步云沙箱网络行为：6 条 TCP 连接均指向内网地址">
+  <figcaption>图 3　沙箱的「网络行为」页：6 条 TCP 全指向 <code>192.168.64.4:5000</code>，判定为「安全 / 白名单 / 保留地址」（图源：shu278 的实验记录）</figcaption>
+</figure>
 
 所以读沙箱报告要看**行为**而不是只看结论标签：网络行为里有没有外连 IP:端口、DNS 请求；进程行为里有没有 `cmd.exe` 子进程、写启动项、注入；样本标签是否命中 `Trojan` / `Backdoor` / `WebShell` 家族。结论是「安全」不代表样本干净，只代表这次运行没表现出恶意。
 
@@ -166,6 +198,8 @@ run
 
 本文**没有实际执行**上述实验：没有生成载荷、没有启动监听、没有写入任何 webshell 文件。文中命令与代码只用于解释原理，未在本机或任何目标上运行。
 
+文中 6 张截图引自两篇公开的实验记录（见文末参考），仅作原理示意，不是本文的实测结果；图中的主机名、用户名、内网地址均来自原作者的环境。
+
 ## 八、小结
 
 - **反向连接的要点是方向**：入站常被拦，出站常放行，所以「让目标来连我」；
@@ -173,3 +207,10 @@ run
 - **两条路径的权限都不高**：拿到 shell 只是立足点，提权是独立阶段；
 - **检测要看行为**：外连、子进程、文件新增，比特征库更稳；
 - **防御的性价比排序**：上传目录不可执行 > 最小权限 > 出站白名单 > 危险函数禁用 > 日志与应急。
+
+## 参考
+
+- 0x1oly404-glitch.《一句话木马实验：从 shell.php 到蚁剑流量、反向会话与沙箱检测》. [链接](https://0x1oly404-glitch.github.io/2026/11/09/webshell-one-liner/)（图 2、图 4、图 5 来源）
+- shu278.《远程控制与 Webshell——反弹木马与一句话木马》. [链接](https://shu278.github.io/2026/11/12/%E8%BF%9C%E7%A8%8B%E6%8E%A7%E5%88%B6%E4%B8%8EWebshell-%E5%8F%8D%E5%BC%B9%E6%9C%A8%E9%A9%AC%E4%B8%8E%E4%B8%80%E5%8F%A5%E8%AF%9D%E6%9C%A8%E9%A9%AC/)（图 1、图 3、图 6 来源）
+- Metasploit 文档：`exploit/multi/handler` 与 `reverse_tcp` 载荷说明
+- PHP 手册：`system` / `shell_exec` / `$_REQUEST`
